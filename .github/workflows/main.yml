@@ -1,0 +1,147 @@
+
+name: Shady Cloud PC - Windows RDP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  secure-rdp:
+    runs-on: windows-2022
+    timeout-minutes: 350
+
+    steps:
+      - name: Configure Windows Account and RDP
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $PasswordText = $env:RDP_PASSWORD
+
+          if ([string]::IsNullOrWhiteSpace($PasswordText)) {
+            throw "RDP_PASSWORD secret is missing."
+          }
+
+          if ($PasswordText.Length -lt 16) {
+            throw "Password must contain at least 16 characters."
+          }
+
+          $Categories = 0
+          if ($PasswordText -cmatch '[A-Z]') { $Categories++ }
+          if ($PasswordText -cmatch '[a-z]') { $Categories++ }
+          if ($PasswordText -match '[0-9]') { $Categories++ }
+          if ($PasswordText -match '[^a-zA-Z0-9]') { $Categories++ }
+
+          if ($Categories -lt 3) {
+            throw "Password must contain at least 3 character categories."
+          }
+
+          if ($PasswordText -match '(?i)shady') {
+            throw "Password must not contain the username."
+          }
+
+          $Password = ConvertTo-SecureString `
+            $PasswordText -AsPlainText -Force
+
+          $User = Get-LocalUser -Name "shady" `
+            -ErrorAction SilentlyContinue
+
+          if (-not $User) {
+            New-LocalUser `
+              -Name "shady" `
+              -Password $Password `
+              -PasswordNeverExpires
+          } else {
+            Set-LocalUser `
+              -Name "shady" `
+              -Password $Password
+          }
+
+          Add-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -Member "shady" `
+            -ErrorAction SilentlyContinue
+
+          Set-ItemProperty `
+            "HKLM:\System\CurrentControlSet\Control\Terminal Server" `
+            -Name fDenyTSConnections -Value 0
+
+          Enable-NetFirewallRule `
+            -DisplayGroup "Remote Desktop"
+
+          Write-Host "Windows account and RDP configured."
+
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $Installer = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest `
+            "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" `
+            -OutFile $Installer
+
+          Start-Process msiexec.exe `
+            -ArgumentList "/i `"$Installer`" /qn /norestart" `
+            -Wait
+
+          Write-Host "Tailscale installed."
+
+      - name: Connect Tailscale
+        shell: pwsh
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
+            throw "TAILSCALE_AUTHKEY secret is missing."
+          }
+
+          $Tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if (-not (Test-Path $Tailscale)) {
+            throw "Tailscale executable not found."
+          }
+
+          & $Tailscale up `
+            --auth-key=$env:TAILSCALE_AUTHKEY `
+            --hostname=shady-cloud-pc `
+            --accept-routes=false
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale connection failed."
+          }
+
+          Write-Host "Tailscale connected."
+
+      - name: Display Connection Information
+        shell: pwsh
+        run: |
+          $Tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          Start-Sleep -Seconds 5
+
+          $IP = & $Tailscale ip -4
+
+          Write-Host "================================"
+          Write-Host "SHADY CLOUD PC"
+          Write-Host "================================"
+          Write-Host "Tailscale IP: $IP"
+          Write-Host "Username: shady"
+          Write-Host "RDP Port: 3389"
+          Write-Host "================================"
+
+      - name: Keep Cloud PC Alive
+        shell: pwsh
+        run: |
+          while ($true) {
+            Start-Sleep -Seconds 60
+            Write-Host "Cloud PC session active: $(Get-Date)"
+          }
+          
