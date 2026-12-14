@@ -1,0 +1,131 @@
+name: Windows Build & Integration Debug
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-diagnostics:
+    runs-on: windows-2022
+    timeout-minutes: 350
+
+    steps:
+      - name: Deep Clean Unused Runner Storage
+        shell: pwsh
+        run: |
+          Stop-Service -Name "docker" -Force -ErrorAction SilentlyContinue
+          $PathsToRemove = @(
+            "C:\Program Files\Microsoft Visual Studio",
+            "C:\Android",
+            "C:\Program Files (x86)\Android",
+            "C:\hostedtoolcache",
+            "C:\ProgramData\Docker",
+            "C:\Program Files\dotnet\sdk",
+            "C:\Strawberry",
+            "C:\tools\mysql",
+            "C:\tools\php",
+            "C:\Miniconda",
+            "C:\Julia"
+          )
+          foreach ($Path in $PathsToRemove) {
+            if (Test-Path $Path) {
+              Remove-Item -Path $Path -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          $DriveC = Get-PSDrive C
+          $FreeC = [math]::Round($DriveC.Free / 1GB, 2)
+          Write-Host "Free C: Drive Space: ${FreeC} GB"
+
+      - name: Configure Virtual Memory (Pagefile)
+        shell: pwsh
+        run: |
+          $cs = Get-CimInstance Win32_ComputerSystem
+          if ($cs.AutomaticManagedPagefile) {
+            $cs.AutomaticManagedPagefile = $false
+            Set-CimInstance -InputObject $cs
+          }
+          $pf = Get-CimInstance Win32_PageFileSetting -Filter "Name='C:\\pagefile.sys'" -ErrorAction SilentlyContinue
+          if (-not $pf) {
+            New-CimInstance -ClassName Win32_PageFileSetting -Property @{
+              Name = "C:\pagefile.sys"
+              InitialSize = 8192
+              MaximumSize = 8192
+            } | Out-Null
+          }
+
+      - name: Configure Environment Access
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PasswordText = $env:RDP_PASSWORD
+
+          if ([string]::IsNullOrWhiteSpace($PasswordText) -or $PasswordText.Length -lt 16) {
+            throw "Invalid or missing secret configuration."
+          }
+
+          $Password = ConvertTo-SecureString $PasswordText -AsPlainText -Force
+          $User = Get-LocalUser -Name "ciadmin" -ErrorAction SilentlyContinue
+
+          if (-not $User) {
+            New-LocalUser -Name "ciadmin" -Password $Password -PasswordNeverExpires
+          } else {
+            Set-LocalUser -Name "ciadmin" -Password $Password
+          }
+
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "ciadmin" -ErrorAction SilentlyContinue
+          Set-ItemProperty "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name fDenyTSConnections -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Installer = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest `
+            "https://tailscale.com" `
+            -OutFile $Installer
+          Start-Process msiexec.exe `
+            -ArgumentList "/i `"$Installer`" /qn /norestart" `
+            -Wait
+
+      - name: Connect Tailscale
+        shell: pwsh
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
+            throw "TAILSCALE_AUTHKEY secret is missing."
+          }
+
+          $Tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $Tailscale up `
+            --auth-key=$env:TAILSCALE_AUTHKEY `
+            --hostname=win-build-runner `
+            --accept-routes=false
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale connection failed."
+          }
+
+      - name: Display Runner Diagnostics
+        shell: pwsh
+        run: |
+          $Tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          Start-Sleep -Seconds 5
+          $IP = & $Tailscale ip -4
+          $RAM = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 2)
+          Write-Host "Runner IP: $IP | User: ciadmin | Physical RAM: ${RAM} GB"
+
+      - name: Hold Environment for Interactive Debug
+        shell: pwsh
+        run: |
+          while ($true) {
+            Start-Sleep -Seconds 60
+            Write-Host "Diagnostic session active: $(Get-Date)"
+          }
+          
