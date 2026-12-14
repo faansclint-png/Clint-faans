@@ -1,4 +1,5 @@
-name: Windows Build & Integration Debug
+
+name: Shady Cloud PC - Windows RDP
 
 on:
   workflow_dispatch:
@@ -7,90 +8,122 @@ permissions:
   contents: read
 
 jobs:
-  build-diagnostics:
+  secure-rdp:
     runs-on: windows-2022
     timeout-minutes: 350
 
     steps:
-      - name: Deep Clean Unused Runner Storage
-        shell: pwsh
-        run: |
-          Stop-Service -Name "docker" -Force -ErrorAction SilentlyContinue
-          $PathsToRemove = @(
-            "C:\Program Files\Microsoft Visual Studio",
-            "C:\Android",
-            "C:\Program Files (x86)\Android",
-            "C:\hostedtoolcache",
-            "C:\ProgramData\Docker",
-            "C:\Program Files\dotnet\sdk",
-            "C:\Strawberry",
-            "C:\tools\mysql",
-            "C:\tools\php",
-            "C:\Miniconda",
-            "C:\Julia"
-          )
-          foreach ($Path in $PathsToRemove) {
-            if (Test-Path $Path) {
-              Remove-Item -Path $Path -Recurse -Force -ErrorAction SilentlyContinue
-            }
-          }
-          $DriveC = Get-PSDrive C
-          $FreeC = [math]::Round($DriveC.Free / 1GB, 2)
-          Write-Host "Free C: Drive Space: ${FreeC} GB"
-
-      - name: Configure Virtual Memory (Pagefile)
-        shell: pwsh
-        run: |
-          $cs = Get-CimInstance Win32_ComputerSystem
-          if ($cs.AutomaticManagedPagefile) {
-            $cs.AutomaticManagedPagefile = $false
-            Set-CimInstance -InputObject $cs
-          }
-          $pf = Get-CimInstance Win32_PageFileSetting -Filter "Name='C:\\pagefile.sys'" -ErrorAction SilentlyContinue
-          if (-not $pf) {
-            New-CimInstance -ClassName Win32_PageFileSetting -Property @{
-              Name = "C:\pagefile.sys"
-              InitialSize = 8192
-              MaximumSize = 8192
-            } | Out-Null
-          }
-
-      - name: Configure Environment Access
+      - name: Configure Windows Account and RDP
         shell: pwsh
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
+
           $PasswordText = $env:RDP_PASSWORD
 
-          if ([string]::IsNullOrWhiteSpace($PasswordText) -or $PasswordText.Length -lt 16) {
-            throw "Invalid or missing secret configuration."
+          if ([string]::IsNullOrWhiteSpace($PasswordText)) {
+            throw "RDP_PASSWORD secret is missing."
           }
 
-          $Password = ConvertTo-SecureString $PasswordText -AsPlainText -Force
-          $User = Get-LocalUser -Name "ciadmin" -ErrorAction SilentlyContinue
+          if ($PasswordText.Length -lt 16) {
+            throw "Password must contain at least 16 characters."
+          }
+
+          $Categories = 0
+          if ($PasswordText -cmatch '[A-Z]') { $Categories++ }
+          if ($PasswordText -cmatch '[a-z]') { $Categories++ }
+          if ($PasswordText -match '[0-9]') { $Categories++ }
+          if ($PasswordText -match '[^a-zA-Z0-9]') { $Categories++ }
+
+          if ($Categories -lt 3) {
+            throw "Password must contain at least 3 character categories."
+          }
+
+          if ($PasswordText -match '(?i)shady') {
+            throw "Password must not contain the username."
+          }
+
+          $Password = ConvertTo-SecureString `
+            $PasswordText -AsPlainText -Force
+
+          $User = Get-LocalUser -Name "shady" `
+            -ErrorAction SilentlyContinue
 
           if (-not $User) {
-            New-LocalUser -Name "ciadmin" -Password $Password -PasswordNeverExpires
+            New-LocalUser `
+              -Name "shady" `
+              -Password $Password `
+              -PasswordNeverExpires | Out-Null
           } else {
-            Set-LocalUser -Name "ciadmin" -Password $Password
+            Set-LocalUser `
+              -Name "shady" `
+              -Password $Password
           }
 
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "ciadmin" -ErrorAction SilentlyContinue
-          Set-ItemProperty "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name fDenyTSConnections -Value 0
-          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          $User = Get-LocalUser -Name "shady"
+
+          # Add shady to Remote Desktop Users
+          $RdpMembers = Get-LocalGroupMember `
+            -Group "Remote Desktop Users"
+
+          if (-not ($RdpMembers | Where-Object {
+            $_.SID.Value -eq $User.SID.Value
+          })) {
+            Add-LocalGroupMember `
+              -Group "Remote Desktop Users" `
+              -Member "shady"
+          }
+
+          # ADD SHADY TO WINDOWS ADMINISTRATORS
+          $AdminMembers = Get-LocalGroupMember `
+            -Group "Administrators"
+
+          if (-not ($AdminMembers | Where-Object {
+            $_.SID.Value -eq $User.SID.Value
+          })) {
+            Add-LocalGroupMember `
+              -Group "Administrators" `
+              -Member "shady"
+          }
+
+          # Verify administrator membership
+          $AdminMembers = Get-LocalGroupMember `
+            -Group "Administrators"
+
+          if (-not ($AdminMembers | Where-Object {
+            $_.SID.Value -eq $User.SID.Value
+          })) {
+            throw "Shady administrator membership verification failed."
+          }
+
+          Set-ItemProperty `
+            "HKLM:\System\CurrentControlSet\Control\Terminal Server" `
+            -Name fDenyTSConnections -Value 0
+
+          Enable-NetFirewallRule `
+            -DisplayGroup "Remote Desktop"
+
+          Write-Host "Shady account configured."
+          Write-Host "Administrator membership verified."
+          Write-Host "RDP configured."
 
       - name: Install Tailscale
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+
           $Installer = "$env:TEMP\tailscale.msi"
+
           Invoke-WebRequest `
-            "https://tailscale.com" `
+            "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" `
             -OutFile $Installer
+
           Start-Process msiexec.exe `
             -ArgumentList "/i `"$Installer`" /qn /norestart" `
             -Wait
+
+          Write-Host "Tailscale installed."
 
       - name: Connect Tailscale
         shell: pwsh
@@ -98,34 +131,50 @@ jobs:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
           $ErrorActionPreference = "Stop"
+
           if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
             throw "TAILSCALE_AUTHKEY secret is missing."
           }
 
           $Tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if (-not (Test-Path $Tailscale)) {
+            throw "Tailscale executable not found."
+          }
+
           & $Tailscale up `
             --auth-key=$env:TAILSCALE_AUTHKEY `
-            --hostname=win-build-runner `
+            --hostname=shady-cloud-pc `
             --accept-routes=false
 
           if ($LASTEXITCODE -ne 0) {
             throw "Tailscale connection failed."
           }
 
-      - name: Display Runner Diagnostics
+          Write-Host "Tailscale connected."
+
+      - name: Display Connection Information
         shell: pwsh
         run: |
           $Tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
-          Start-Sleep -Seconds 5
-          $IP = & $Tailscale ip -4
-          $RAM = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 2)
-          Write-Host "Runner IP: $IP | User: ciadmin | Physical RAM: ${RAM} GB"
 
-      - name: Hold Environment for Interactive Debug
+          Start-Sleep -Seconds 5
+
+          $IP = & $Tailscale ip -4
+
+          Write-Host "================================"
+          Write-Host "SHADY CLOUD PC"
+          Write-Host "================================"
+          Write-Host "Tailscale IP: $IP"
+          Write-Host "Username: shady"
+          Write-Host "RDP Port: 3389"
+          Write-Host "Administrator: Enabled"
+          Write-Host "================================"
+
+      - name: Keep Cloud PC Alive
         shell: pwsh
         run: |
           while ($true) {
             Start-Sleep -Seconds 60
-            Write-Host "Diagnostic session active: $(Get-Date)"
+            Write-Host "Cloud PC session active: $(Get-Date)"
           }
-          
