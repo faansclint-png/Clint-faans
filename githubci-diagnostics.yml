@@ -36,12 +36,8 @@ jobs:
           if ($PasswordText -match '[0-9]') { $Categories++ }
           if ($PasswordText -match '[^a-zA-Z0-9]') { $Categories++ }
 
-          if ($Categories -lt 3) {
-            throw "Password must contain at least 3 character categories."
-          }
-
-          if ($PasswordText -match '(?i)shady') {
-            throw "Password must not contain the username."
+          if ($Categories -lt 3 -or $PasswordText -match '(?i)shady') {
+            throw "Password does not meet security requirements."
           }
 
           $Password = ConvertTo-SecureString `
@@ -58,45 +54,51 @@ jobs:
           } else {
             Set-LocalUser `
               -Name "shady" `
-              -Password $Password
+              -Password $Password `
+              -PasswordNeverExpires $true
           }
 
           $User = Get-LocalUser -Name "shady"
 
-          # Add shady to Remote Desktop Users
+          # Resolve Windows groups using their permanent SIDs
+          $AdminGroup = Get-LocalGroup -SID "S-1-5-32-544"
+          $RdpGroup = Get-LocalGroup -SID "S-1-5-32-555"
+
+          # Administrator membership
+          $AdminMembers = Get-LocalGroupMember `
+            -Group $AdminGroup.Name
+
+          if (-not ($AdminMembers | Where-Object {
+            $_.SID.Value -eq $User.SID.Value
+          })) {
+            Add-LocalGroupMember `
+              -Group $AdminGroup.Name `
+              -Member $User.Name
+          }
+
+          # Remote Desktop membership
           $RdpMembers = Get-LocalGroupMember `
-            -Group "Remote Desktop Users"
+            -Group $RdpGroup.Name
 
           if (-not ($RdpMembers | Where-Object {
             $_.SID.Value -eq $User.SID.Value
           })) {
             Add-LocalGroupMember `
-              -Group "Remote Desktop Users" `
-              -Member "shady"
-          }
-
-          # ADD SHADY TO WINDOWS ADMINISTRATORS
-          $AdminMembers = Get-LocalGroupMember `
-            -Group "Administrators"
-
-          if (-not ($AdminMembers | Where-Object {
-            $_.SID.Value -eq $User.SID.Value
-          })) {
-            Add-LocalGroupMember `
-              -Group "Administrators" `
-              -Member "shady"
+              -Group $RdpGroup.Name `
+              -Member $User.Name
           }
 
           # Verify administrator membership
           $AdminMembers = Get-LocalGroupMember `
-            -Group "Administrators"
+            -Group $AdminGroup.Name
 
           if (-not ($AdminMembers | Where-Object {
             $_.SID.Value -eq $User.SID.Value
           })) {
-            throw "Shady administrator membership verification failed."
+            throw "Administrator membership verification failed."
           }
 
+          # Configure RDP
           Set-ItemProperty `
             "HKLM:\System\CurrentControlSet\Control\Terminal Server" `
             -Name fDenyTSConnections -Value 0
@@ -104,7 +106,13 @@ jobs:
           Enable-NetFirewallRule `
             -DisplayGroup "Remote Desktop"
 
-          Write-Host "Shady account configured."
+          # Restrict RDP inbound access to Tailscale addresses
+          Get-NetFirewallRule -DisplayGroup "Remote Desktop" |
+            Where-Object Enabled -eq "True" |
+            Set-NetFirewallRule `
+              -RemoteAddress "100.64.0.0/10"
+
+          Write-Host "User configured."
           Write-Host "Administrator membership verified."
           Write-Host "RDP configured."
 
@@ -119,11 +127,15 @@ jobs:
             "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" `
             -OutFile $Installer
 
-          Start-Process msiexec.exe `
+          $Process = Start-Process msiexec.exe `
             -ArgumentList "/i `"$Installer`" /qn /norestart" `
-            -Wait
+            -Wait -PassThru
 
-          Write-Host "Tailscale installed."
+          if ($Process.ExitCode -notin @(0, 3010)) {
+            throw "Tailscale installation failed: $($Process.ExitCode)"
+          }
+
+          Write-Host "Tailscale installation completed."
 
       - name: Connect Tailscale
         shell: pwsh
@@ -151,14 +163,59 @@ jobs:
             throw "Tailscale connection failed."
           }
 
-          Write-Host "Tailscale connected."
+          Start-Sleep -Seconds 5
+
+          Write-Host "Tailscale status:"
+          & $Tailscale status
+
+      - name: Cloud PC Hardware Diagnostics
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          Write-Host "===== SYSTEM INFORMATION ====="
+
+          $System = Get-CimInstance Win32_ComputerSystem
+          $OS = Get-CimInstance Win32_OperatingSystem
+
+          Write-Host "Computer: $($System.Name)"
+          Write-Host "Windows: $($OS.Caption)"
+          Write-Host "RAM: $([math]::Round($System.TotalPhysicalMemory / 1GB, 2)) GB"
+
+          Write-Host "===== CPU ====="
+
+          Get-CimInstance Win32_Processor |
+            Select-Object Name, NumberOfCores,
+              NumberOfLogicalProcessors
+
+          Write-Host "===== GRAPHICS ====="
+
+          Get-CimInstance Win32_VideoController |
+            Select-Object Name, DriverVersion,
+              VideoProcessor, AdapterRAM
+
+          Write-Host "===== STORAGE ====="
+
+          Get-CimInstance Win32_LogicalDisk |
+            Where-Object DriveType -eq 3 |
+            Select-Object DeviceID,
+              @{Name="TotalGB";Expression={[math]::Round($_.Size / 1GB, 2)}},
+              @{Name="FreeGB";Expression={[math]::Round($_.FreeSpace / 1GB, 2)}}
+
+          Write-Host "===== VULKAN DRIVER CHECK ====="
+
+          if (Test-Path "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers") {
+            Get-ItemProperty "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers"
+          } else {
+            Write-Host "No Vulkan driver registry entries found."
+          }
+
+          Write-Host "===== DIAGNOSTICS COMPLETE ====="
 
       - name: Display Connection Information
         shell: pwsh
         run: |
           $Tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
-
-          Start-Sleep -Seconds 5
 
           $IP = & $Tailscale ip -4
 
@@ -168,7 +225,7 @@ jobs:
           Write-Host "Tailscale IP: $IP"
           Write-Host "Username: shady"
           Write-Host "RDP Port: 3389"
-          Write-Host "Administrator: Enabled"
+          Write-Host "Administrator: Verified"
           Write-Host "================================"
 
       - name: Keep Cloud PC Alive
@@ -176,5 +233,5 @@ jobs:
         run: |
           while ($true) {
             Start-Sleep -Seconds 60
-            Write-Host "Cloud PC session active: $(Get-Date)"
+            Write-Host "Cloud PC active: $(Get-Date)"
           }
