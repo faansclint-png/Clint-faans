@@ -58,45 +58,25 @@ jobs:
               -PasswordNeverExpires $true
           }
 
-          $User = Get-LocalUser -Name "shady"
+          # Configure administrator permissions
+          net localgroup Administrators shady /add
 
-          # Resolve Windows groups using their permanent SIDs
-          $AdminGroup = Get-LocalGroup -SID "S-1-5-32-544"
-          $RdpGroup = Get-LocalGroup -SID "S-1-5-32-555"
-
-          # Administrator membership
-          $AdminMembers = Get-LocalGroupMember `
-            -Group $AdminGroup.Name
-
-          if (-not ($AdminMembers | Where-Object {
-            $_.SID.Value -eq $User.SID.Value
-          })) {
-            Add-LocalGroupMember `
-              -Group $AdminGroup.Name `
-              -Member $User.Name
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not add shady to Administrators."
           }
 
-          # Remote Desktop membership
-          $RdpMembers = Get-LocalGroupMember `
-            -Group $RdpGroup.Name
+          # Configure Remote Desktop permissions
+          net localgroup "Remote Desktop Users" shady /add
 
-          if (-not ($RdpMembers | Where-Object {
-            $_.SID.Value -eq $User.SID.Value
-          })) {
-            Add-LocalGroupMember `
-              -Group $RdpGroup.Name `
-              -Member $User.Name
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not add shady to Remote Desktop Users."
           }
 
-          # Verify administrator membership
-          $AdminMembers = Get-LocalGroupMember `
-            -Group $AdminGroup.Name
+          # Verify membership
+          net localgroup Administrators
+          net localgroup "Remote Desktop Users"
 
-          if (-not ($AdminMembers | Where-Object {
-            $_.SID.Value -eq $User.SID.Value
-          })) {
-            throw "Administrator membership verification failed."
-          }
+          Write-Host "Account permissions configured."
 
           # Configure RDP
           Set-ItemProperty `
@@ -113,7 +93,6 @@ jobs:
               -RemoteAddress "100.64.0.0/10"
 
           Write-Host "User configured."
-          Write-Host "Administrator membership verified."
           Write-Host "RDP configured."
 
       - name: Install Tailscale
@@ -225,7 +204,7 @@ jobs:
           Write-Host "Tailscale IP: $IP"
           Write-Host "Username: shady"
           Write-Host "RDP Port: 3389"
-          Write-Host "Administrator: Verified"
+          Write-Host "Administrator: Check group output"
           Write-Host "================================"
 
       - name: Keep Cloud PC Alive
